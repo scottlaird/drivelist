@@ -49,18 +49,21 @@ func (t *tx) openDIMMs(hostID int64) (map[string]dimmRow, error) {
 
 // dimmModuleKey is the key a module is tracked by: its part and serial,
 // or, when the serial can't tell it apart from others, the host and slot
-// it was found in with its part.
-func dimmModuleKey(hostID int64, d DIMM) string {
-	if DIMMIdentifiable(d.Serial) {
+// it was found in with its part. shared says the part and serial are on
+// more than one module in this report: soldered memory often gives every
+// package the same serial (r3's LPDDR5 all report 20000000), which no
+// pattern for placeholders can know.
+func dimmModuleKey(hostID int64, d DIMM, shared bool) string {
+	if DIMMIdentifiable(d.Serial) && !shared {
 		return d.Part + "|" + d.Serial
 	}
 	return fmt.Sprintf("slot:%d:%s|%s", hostID, d.Key(), d.Part)
 }
 
 // upsertDIMMModule records the module d describes, seen now, and returns
-// its id. What the module says about itself (size, ranks, widths) is
-// refreshed from the report.
-func (t *tx) upsertDIMMModule(hostID int64, d DIMM) (int64, error) {
+// its id; shared is as for dimmModuleKey. What the module says about
+// itself (size, ranks, widths) is refreshed from the report.
+func (t *tx) upsertDIMMModule(hostID int64, d DIMM, shared bool) (int64, error) {
 	var id int64
 	err := t.QueryRowContext(t.ctx, `
 		INSERT INTO dimm_module (key, manufacturer, part, serial, size_bytes, ranks, type, total_width, data_width, first_seen, last_seen)
@@ -68,7 +71,7 @@ func (t *tx) upsertDIMMModule(hostID int64, d DIMM) (int64, error) {
 		ON CONFLICT (key) DO UPDATE SET manufacturer = excluded.manufacturer, size_bytes = excluded.size_bytes, ranks = excluded.ranks, type = excluded.type,
 			total_width = excluded.total_width, data_width = excluded.data_width, last_seen = excluded.last_seen
 		RETURNING module_id`,
-		dimmModuleKey(hostID, d), d.Manufacturer, d.Part, d.Serial, d.SizeBytes, d.Ranks, d.Type, d.TotalWidth, d.DataWidth, t.obs, t.obs).Scan(&id)
+		dimmModuleKey(hostID, d, shared), d.Manufacturer, d.Part, d.Serial, d.SizeBytes, d.Ranks, d.Type, d.TotalWidth, d.DataWidth, t.obs, t.obs).Scan(&id)
 	return id, err
 }
 
@@ -117,6 +120,15 @@ func (t *tx) ingestDIMMs(host *hostRow, r Report) error {
 	if err != nil {
 		return err
 	}
+	// How many slots report each part and serial.
+	slots := map[string]map[string]bool{}
+	for _, d := range r.DIMMs {
+		id := d.Part + "|" + d.Serial
+		if slots[id] == nil {
+			slots[id] = map[string]bool{}
+		}
+		slots[id][d.Key()] = true
+	}
 	seen := map[string]bool{}
 	for _, d := range r.DIMMs {
 		key := d.Key()
@@ -124,7 +136,7 @@ func (t *tx) ingestDIMMs(host *hostRow, r Report) error {
 			continue
 		}
 		seen[key] = true
-		moduleID, err := t.upsertDIMMModule(host.id, d)
+		moduleID, err := t.upsertDIMMModule(host.id, d, len(slots[d.Part+"|"+d.Serial]) > 1)
 		if err != nil {
 			return err
 		}

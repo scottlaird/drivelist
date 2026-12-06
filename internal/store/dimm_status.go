@@ -100,11 +100,11 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 	}
 	slot = strings.TrimSpace(slot)
 	type cand struct {
-		key string
+		key, moduleKey string
 		DIMMRef
 	}
 	find := func(q string) ([]cand, error) {
-		rows, err := s.db.QueryContext(ctx, `SELECT p.key, m.module_id, m.part, m.serial FROM `+dimmFrom+` WHERE p.host_id = ? AND `+q+` ORDER BY p.ended_at IS NULL DESC, p.last_seen DESC`, h.ID, slot)
+		rows, err := s.db.QueryContext(ctx, `SELECT p.key, m.key, m.module_id, m.part, m.serial FROM `+dimmFrom+` WHERE p.host_id = ? AND `+q+` ORDER BY p.ended_at IS NULL DESC, p.last_seen DESC`, h.ID, slot)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +113,7 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 		seen := map[string]bool{}
 		for rows.Next() {
 			var c cand
-			if err := rows.Scan(&c.key, &c.id, &c.Part, &c.Serial); err != nil {
+			if err := rows.Scan(&c.key, &c.moduleKey, &c.id, &c.Part, &c.Serial); err != nil {
 				return nil, err
 			}
 			if !seen[c.key] {
@@ -133,8 +133,8 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 			continue
 		case 1:
 			c := found[0]
-			if !DIMMIdentifiable(c.Serial) {
-				return DIMMRef{}, fmt.Errorf("the module in %s %s reports %w (%q), so it can't be told apart from others", h.Hostname, c.key, ErrNoSerial, c.Serial)
+			if strings.HasPrefix(c.moduleKey, "slot:") {
+				return DIMMRef{}, fmt.Errorf("the module in %s %s reports %w (%q, or one other modules share), so it can't be told apart from others", h.Hostname, c.key, ErrNoSerial, c.Serial)
 			}
 			return c.DIMMRef, nil
 		}
