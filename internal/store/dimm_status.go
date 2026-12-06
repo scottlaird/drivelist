@@ -134,7 +134,10 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 		case 1:
 			c := found[0]
 			if strings.HasPrefix(c.moduleKey, "slot:") {
-				return DIMMRef{}, fmt.Errorf("the module in %s %s reports %w (%q, or one other modules share), so it can't be told apart from others", h.Hostname, c.key, ErrNoSerial, c.Serial)
+				if DIMMIdentifiable(c.Serial) {
+					return DIMMRef{}, fmt.Errorf("the module in %s %s has %w: other modules on %s report the same part and serial (%q), so it can't be told apart from them", h.Hostname, c.key, ErrNoSerial, h.Hostname, c.Serial)
+				}
+				return DIMMRef{}, fmt.Errorf("the module in %s %s reports %w (%q), so it can't be told apart from others", h.Hostname, c.key, ErrNoSerial, c.Serial)
 			}
 			return c.DIMMRef, nil
 		}
