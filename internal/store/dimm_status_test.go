@@ -357,8 +357,8 @@ func TestDIMMSharedSerials(t *testing.T) {
 	if _, err := h.s.ResolveDIMM(h.ctx, "20000000"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ResolveDIMM(shared serial) = %v, want not found", err)
 	}
-	if _, err := h.s.ResolveDIMM(h.ctx, "storage1:Controller0-ChannelA"); !errors.Is(err, ErrNoSerial) {
-		t.Errorf("ResolveDIMM(storage1:Controller0-ChannelA) = %v, want ErrNoSerial", err)
+	if _, err := h.s.ResolveDIMM(h.ctx, "storage1:Controller0-ChannelA"); !errors.Is(err, ErrNoSerial) || !strings.Contains(err.Error(), "other modules on storage1 report the same part and serial") {
+		t.Errorf("ResolveDIMM(storage1:Controller0-ChannelA) = %v, want ErrNoSerial saying the serial is shared", err)
 	}
 }
 

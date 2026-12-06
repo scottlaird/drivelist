@@ -27,8 +27,9 @@ slot as dimms prints it, or an unambiguous prefix).
 
 A status belongs to the module, by part and serial, so it follows the
 module to another slot or host. Modules whose firmware reports no serial
-or a placeholder one (00000000, "Unknown") can't be told apart, so they
-can't be marked.`,
+or a placeholder one (00000000, "Unknown"), or the same serial for several
+modules in one host (soldered LPDDR often does), can't be told apart, so
+they can't be marked.`,
 		Args: usageArgs(1, -1, "drivelist dimm REF [mark STATUS | note TEXT]"),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ref, rest := args[0], args[1:]
