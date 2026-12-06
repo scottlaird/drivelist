@@ -2,7 +2,6 @@ package store
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,15 +30,17 @@ func DIMMIdentifiable(serial string) bool {
 // DIMMRef names a memory module across slots and hosts.
 type DIMMRef struct {
 	Part, Serial string
+	id           int64 // its dimm_module row
 }
 
 func (r DIMMRef) String() string { return strings.TrimSpace(r.Part + " " + r.Serial) }
 
 // ResolveDIMM finds the module ref names. ref is a serial, an
 // unambiguous prefix of one, PART/SERIAL, or HOST:SLOT for the module in
-// that slot now (or last). Modules the server has only seen with a
-// placeholder serial match only by HOST:SLOT, and then fail: there is
-// nothing to key a status on.
+// that slot now (or last). Every module the server has seen counts,
+// including ones since replaced or pulled. A module with a placeholder
+// serial matches only by HOST:SLOT, and then fails: it can't be told
+// apart from others, so nothing is kept about it as a module.
 func (s *Store) ResolveDIMM(ctx context.Context, ref string) (DIMMRef, error) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -49,7 +50,7 @@ func (s *Store) ResolveDIMM(ctx context.Context, ref string) (DIMMRef, error) {
 		return s.resolveDIMMSlot(ctx, ref, host, slot)
 	}
 	find := func(q string, args ...any) ([]DIMMRef, error) {
-		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT part, serial FROM dimm WHERE `+q+` ORDER BY serial, part`, args...)
+		rows, err := s.db.QueryContext(ctx, `SELECT module_id, part, serial FROM dimm_module WHERE key NOT LIKE 'slot:%' AND `+q+` ORDER BY serial, part`, args...)
 		if err != nil {
 			return nil, err
 		}
@@ -57,12 +58,10 @@ func (s *Store) ResolveDIMM(ctx context.Context, ref string) (DIMMRef, error) {
 		var out []DIMMRef
 		for rows.Next() {
 			var r DIMMRef
-			if err := rows.Scan(&r.Part, &r.Serial); err != nil {
+			if err := rows.Scan(&r.id, &r.Part, &r.Serial); err != nil {
 				return nil, err
 			}
-			if DIMMIdentifiable(r.Serial) {
-				out = append(out, r)
-			}
+			out = append(out, r)
 		}
 		return out, rows.Err()
 	}
@@ -101,10 +100,11 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 	}
 	slot = strings.TrimSpace(slot)
 	type cand struct {
-		key, part, serial string
+		key string
+		DIMMRef
 	}
 	find := func(q string) ([]cand, error) {
-		rows, err := s.db.QueryContext(ctx, `SELECT key, part, serial FROM dimm WHERE host_id = ? AND `+q+` ORDER BY gone_at IS NULL DESC, last_seen DESC`, h.ID, slot)
+		rows, err := s.db.QueryContext(ctx, `SELECT p.key, m.module_id, m.part, m.serial FROM `+dimmFrom+` WHERE p.host_id = ? AND `+q+` ORDER BY p.ended_at IS NULL DESC, p.last_seen DESC`, h.ID, slot)
 		if err != nil {
 			return nil, err
 		}
@@ -113,7 +113,7 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 		seen := map[string]bool{}
 		for rows.Next() {
 			var c cand
-			if err := rows.Scan(&c.key, &c.part, &c.serial); err != nil {
+			if err := rows.Scan(&c.key, &c.id, &c.Part, &c.Serial); err != nil {
 				return nil, err
 			}
 			if !seen[c.key] {
@@ -123,7 +123,7 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 		}
 		return out, rows.Err()
 	}
-	for _, q := range []string{`key = ? COLLATE NOCASE`, `key LIKE ? || '%' COLLATE NOCASE`} {
+	for _, q := range []string{`p.key = ? COLLATE NOCASE`, `p.key LIKE ? || '%' COLLATE NOCASE`} {
 		found, err := find(q)
 		if err != nil {
 			return DIMMRef{}, err
@@ -133,10 +133,10 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 			continue
 		case 1:
 			c := found[0]
-			if !DIMMIdentifiable(c.serial) {
-				return DIMMRef{}, fmt.Errorf("the module in %s %s reports %w (%q), so it can't be told apart from others", h.Hostname, c.key, ErrNoSerial, c.serial)
+			if !DIMMIdentifiable(c.Serial) {
+				return DIMMRef{}, fmt.Errorf("the module in %s %s reports %w (%q), so it can't be told apart from others", h.Hostname, c.key, ErrNoSerial, c.Serial)
 			}
-			return DIMMRef{Part: c.part, Serial: c.serial}, nil
+			return c.DIMMRef, nil
 		}
 		var names []string
 		for _, c := range found {
@@ -145,18 +145,6 @@ func (s *Store) resolveDIMMSlot(ctx context.Context, ref, hostRef, slot string) 
 		return DIMMRef{}, &AmbiguousError{Ref: ref, Candidates: names}
 	}
 	return DIMMRef{}, fmt.Errorf("dimm %q: no slot %q on %s: %w", ref, slot, h.Hostname, ErrNotFound)
-}
-
-// dimmStatus returns a module's status; ok when nobody has set one.
-func dimmStatus(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}, r DIMMRef) (string, error) {
-	var status string
-	err := q.QueryRowContext(ctx, `SELECT status FROM dimm_status WHERE part = ? AND serial = ?`, r.Part, r.Serial).Scan(&status)
-	if errors.Is(err, sql.ErrNoRows) {
-		return StatusOK, nil
-	}
-	return status, err
 }
 
 // AnnotateDIMM records a status change or a note on a memory module, as
@@ -181,12 +169,8 @@ func (s *Store) AnnotateDIMM(ctx context.Context, ref, status, note, actor strin
 	defer sqlTx.Rollback()
 	t := &tx{Tx: sqlTx, ctx: ctx, now: now.Unix(), obs: now.Unix()}
 	var hostID int64
-	var key string
-	if err := t.QueryRowContext(ctx, `SELECT host_id, key FROM dimm WHERE part = ? AND serial = ? ORDER BY gone_at IS NULL DESC, last_seen DESC LIMIT 1`, m.Part, m.Serial).Scan(&hostID, &key); err != nil {
-		return Event{}, err
-	}
-	previous, err := dimmStatus(ctx, t, m)
-	if err != nil {
+	var key, previous string
+	if err := t.QueryRowContext(ctx, `SELECT p.host_id, p.key, m.status FROM `+dimmFrom+` WHERE m.module_id = ? ORDER BY p.ended_at IS NULL DESC, p.last_seen DESC LIMIT 1`, m.id).Scan(&hostID, &key, &previous); err != nil {
 		return Event{}, err
 	}
 	kind := EventDimmNote
@@ -194,7 +178,7 @@ func (s *Store) AnnotateDIMM(ctx context.Context, ref, status, note, actor strin
 	if status != "" {
 		kind = EventDimmStatusChanged
 		detail["status"], detail["previous"] = status, previous
-		if _, err := t.ExecContext(ctx, `INSERT INTO dimm_status (part, serial, status) VALUES (?, ?, ?) ON CONFLICT (part, serial) DO UPDATE SET status = excluded.status`, m.Part, m.Serial, status); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE dimm_module SET status = ? WHERE module_id = ?`, status, m.id); err != nil {
 			return Event{}, err
 		}
 	}
@@ -240,22 +224,21 @@ func (s *Store) GetDIMM(ctx context.Context, ref string) (DIMMDetail, error) {
 		return DIMMDetail{}, err
 	}
 	d := DIMMDetail{DIMMRef: m}
-	if d.Status, err = dimmStatus(ctx, s.db, m); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT status FROM dimm_module WHERE module_id = ?`, m.id).Scan(&d.Status); err != nil {
 		return DIMMDetail{}, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT h.hostname, `+dimmColumns+` FROM dimm d JOIN host h USING (host_id) WHERE d.part = ? AND d.serial = ? ORDER BY d.gone_at IS NULL DESC, d.last_seen DESC`, m.Part, m.Serial)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+dimmColumns+`, h.hostname FROM `+dimmFrom+` JOIN host h ON h.host_id = p.host_id WHERE m.module_id = ? ORDER BY p.ended_at IS NULL DESC, p.last_seen DESC`, m.id)
 	if err != nil {
 		return DIMMDetail{}, err
 	}
 	for rows.Next() {
 		var p DIMMPlace
-		var r dimmRow
-		var key string
-		if err := rows.Scan(&p.Hostname, &key, &r.Slot, &r.Bank, &r.SizeBytes, &r.Ranks, &r.Type, &r.SpeedMTs, &r.Manufacturer, &r.Part, &r.Serial, &r.EDAC, &r.EDACType, &r.EDACBytes, &r.Mapping, &r.CE, &r.UE, &r.TotalWidth, &r.DataWidth, &r.EDACMode, &r.firstSeen, &r.lastSeen, &r.gone); err != nil {
+		r, err := scanDIMM(rows, &p.Hostname)
+		if err != nil {
 			rows.Close()
 			return DIMMDetail{}, err
 		}
-		p.DIMM, p.FirstSeen, p.LastSeen, p.GoneAt = r.DIMM, time.Unix(r.firstSeen, 0).UTC(), time.Unix(r.lastSeen, 0).UTC(), unix(r.gone)
+		p.DIMM, p.FirstSeen, p.LastSeen, p.GoneAt = r.DIMM, time.Unix(r.firstSeen, 0).UTC(), time.Unix(r.lastSeen, 0).UTC(), unix(r.ended)
 		d.Places = append(d.Places, p)
 	}
 	rows.Close()

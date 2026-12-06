@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/scottlaird/drivelist/hardware"
 	"io/fs"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -66,7 +67,11 @@ func (s *Store) Close() error { return s.db.Close() }
 
 // migrate applies every migrations/NNN_*.sql not yet recorded in
 // schema_version, each in its own transaction, in name order.
-func (s *Store) migrate(ctx context.Context) error {
+func (s *Store) migrate(ctx context.Context) error { return s.migrateTo(ctx, math.MaxInt) }
+
+// migrateTo is migrate, stopping after version upTo; tests use it to
+// build a database as an older server left it.
+func (s *Store) migrateTo(ctx context.Context, upTo int) error {
 	if _, err := s.db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
 		return err
 	}
@@ -84,7 +89,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		if _, err := fmt.Sscanf(strings.TrimPrefix(name, "migrations/"), "%d_", &version); err != nil {
 			return fmt.Errorf("migration %s: name must start with a number", name)
 		}
-		if version <= current {
+		if version <= current || version > upTo {
 			continue
 		}
 		body, err := migrationFS.ReadFile(name)

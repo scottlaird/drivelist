@@ -9,24 +9,29 @@ import (
 	"time"
 )
 
-// dimmRow is a dimm row.
+// dimmRow is a placement joined to its module.
 type dimmRow struct {
 	DIMM
-	firstSeen, lastSeen int64
-	gone                sql.NullInt64
+	placementID, moduleID int64
+	firstSeen, lastSeen   int64
+	ended                 sql.NullInt64
 }
 
-const dimmColumns = `d.key, d.slot, d.bank, d.size_bytes, d.ranks, d.type, d.speed_mts, d.manufacturer, d.part, d.serial, d.edac, d.edac_type, d.edac_size_bytes, d.mapping, d.ce, d.ue, d.total_width, d.data_width, d.edac_mode, d.first_seen, d.last_seen, d.gone_at`
+// dimmFrom is the tables dimmColumns reads: a placement and its module.
+const dimmFrom = `dimm_placement p JOIN dimm_module m USING (module_id)`
 
-func scanDIMM(rows interface{ Scan(...any) error }) (dimmRow, error) {
+const dimmColumns = `p.placement_id, p.module_id, p.key, p.slot, p.bank, m.size_bytes, m.ranks, m.type, p.speed_mts, m.manufacturer, m.part, m.serial, p.edac, p.edac_type, p.edac_size_bytes, p.mapping, p.ce, p.ue, m.total_width, m.data_width, p.edac_mode, p.first_seen, p.last_seen, p.ended_at`
+
+func scanDIMM(rows interface{ Scan(...any) error }, extra ...any) (dimmRow, error) {
 	var d dimmRow
 	var key string
-	err := rows.Scan(&key, &d.Slot, &d.Bank, &d.SizeBytes, &d.Ranks, &d.Type, &d.SpeedMTs, &d.Manufacturer, &d.Part, &d.Serial, &d.EDAC, &d.EDACType, &d.EDACBytes, &d.Mapping, &d.CE, &d.UE, &d.TotalWidth, &d.DataWidth, &d.EDACMode, &d.firstSeen, &d.lastSeen, &d.gone)
+	err := rows.Scan(append([]any{&d.placementID, &d.moduleID, &key, &d.Slot, &d.Bank, &d.SizeBytes, &d.Ranks, &d.Type, &d.SpeedMTs, &d.Manufacturer, &d.Part, &d.Serial, &d.EDAC, &d.EDACType, &d.EDACBytes, &d.Mapping, &d.CE, &d.UE, &d.TotalWidth, &d.DataWidth, &d.EDACMode, &d.firstSeen, &d.lastSeen, &d.ended}, extra...)...)
 	return d, err
 }
 
-func (t *tx) dimms(hostID int64) (map[string]dimmRow, error) {
-	rows, err := t.QueryContext(t.ctx, `SELECT `+dimmColumns+` FROM dimm d WHERE d.host_id = ?`, hostID)
+// openDIMMs returns the host's present placements by slot key.
+func (t *tx) openDIMMs(hostID int64) (map[string]dimmRow, error) {
+	rows, err := t.QueryContext(t.ctx, `SELECT `+dimmColumns+` FROM `+dimmFrom+` WHERE p.host_id = ? AND p.ended_at IS NULL`, hostID)
 	if err != nil {
 		return nil, err
 	}
@@ -42,13 +47,45 @@ func (t *tx) dimms(hostID int64) (map[string]dimmRow, error) {
 	return out, rows.Err()
 }
 
-// ingestDIMMs folds the report's memory modules into the host's dimm
-// rows: a module appearing, vanishing, or changing serial in its slot is
-// a dimm_changed event; EDAC counts that grew since the last report
-// leave a sample and, once per module per day, a memory_errors event.
-// The counts count since boot, so the first report from a new boot
-// (by boot id) restarts them. A report with no modules at all (an older
-// agent, a host that describes none) changes nothing.
+// dimmModuleKey is the key a module is tracked by: its part and serial,
+// or, when the serial can't tell it apart from others, the host and slot
+// it was found in with its part.
+func dimmModuleKey(hostID int64, d DIMM) string {
+	if DIMMIdentifiable(d.Serial) {
+		return d.Part + "|" + d.Serial
+	}
+	return fmt.Sprintf("slot:%d:%s|%s", hostID, d.Key(), d.Part)
+}
+
+// upsertDIMMModule records the module d describes, seen now, and returns
+// its id. What the module says about itself (size, ranks, widths) is
+// refreshed from the report.
+func (t *tx) upsertDIMMModule(hostID int64, d DIMM) (int64, error) {
+	var id int64
+	err := t.QueryRowContext(t.ctx, `
+		INSERT INTO dimm_module (key, manufacturer, part, serial, size_bytes, ranks, type, total_width, data_width, first_seen, last_seen)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT (key) DO UPDATE SET manufacturer = excluded.manufacturer, size_bytes = excluded.size_bytes, ranks = excluded.ranks, type = excluded.type,
+			total_width = excluded.total_width, data_width = excluded.data_width, last_seen = excluded.last_seen
+		RETURNING module_id`,
+		dimmModuleKey(hostID, d), d.Manufacturer, d.Part, d.Serial, d.SizeBytes, d.Ranks, d.Type, d.TotalWidth, d.DataWidth, t.obs, t.obs).Scan(&id)
+	return id, err
+}
+
+// endDIMMPlacement closes a placement as of this report.
+func (t *tx) endDIMMPlacement(id int64, reason string) error {
+	_, err := t.ExecContext(t.ctx, `UPDATE dimm_placement SET ended_at = ?, end_reason = ? WHERE placement_id = ?`, t.obs, reason, id)
+	return err
+}
+
+// ingestDIMMs folds the report's memory modules into the host's
+// placements: a module appearing in a slot, vanishing from it, or being
+// replaced there by another (its serial changed) ends or opens a
+// placement and is a dimm_changed event. EDAC counts that grew since the
+// last report leave a sample and, once per module per day, a
+// memory_errors event. The counts count since boot, so the first report
+// from a new boot (by boot id) restarts them. A report with no modules at
+// all (an older agent, a host that describes none) changes nothing.
 func (t *tx) ingestDIMMs(host *hostRow, r Report) error {
 	if len(r.DIMMs) == 0 {
 		return nil
@@ -76,7 +113,7 @@ func (t *tx) ingestDIMMs(host *hostRow, r Report) error {
 			return err
 		}
 	}
-	prev, err := t.dimms(host.id)
+	open, err := t.openDIMMs(host.id)
 	if err != nil {
 		return err
 	}
@@ -87,51 +124,70 @@ func (t *tx) ingestDIMMs(host *hostRow, r Report) error {
 			continue
 		}
 		seen[key] = true
-		p, ok := prev[key]
+		moduleID, err := t.upsertDIMMModule(host.id, d)
+		if err != nil {
+			return err
+		}
+		p, ok := open[key]
+		if ok && p.moduleID != moduleID && (p.Serial == "" || d.Serial == "") {
+			// One report with no serial at all (an older agent, a
+			// firmware hiccup) is not a different module: keep the
+			// placement and follow the report's idea of the module.
+			if _, err := t.ExecContext(t.ctx, `UPDATE dimm_placement SET module_id = ? WHERE placement_id = ?`, moduleID, p.placementID); err != nil {
+				return err
+			}
+			p.moduleID = moduleID
+		}
 		detail := map[string]any{"slot": d.Slot, "edac": d.EDAC, "serial": d.Serial, "part": d.Part, "size_bytes": d.SizeBytes}
-		first := t.obs
 		switch {
-		case !ok || p.gone.Valid:
+		case !ok:
 			detail["change"] = "appeared"
 			if err := t.event(EventDimmChanged, 0, host.id, detail, "report", 0); err != nil {
 				return err
 			}
-		case p.Serial != d.Serial && p.Serial != "" && d.Serial != "":
-			// A new module in the slot: its own first sight, its own counts.
+		case p.moduleID != moduleID:
+			// A new module in the slot: the old one's placement ends, and
+			// the new one starts its own, with its own counts.
+			if err := t.endDIMMPlacement(p.placementID, "replaced"); err != nil {
+				return err
+			}
 			detail["change"], detail["from_serial"], detail["from_part"] = "replaced", p.Serial, p.Part
 			if err := t.event(EventDimmChanged, 0, host.id, detail, "report", 0); err != nil {
 				return err
 			}
+			ok = false
 		default:
-			first = p.firstSeen
-			// Counts since boot, compared within one boot only. A
-			// replaced module's counts are its own.
+			// Counts since boot, compared within one boot only.
 			if !fresh && d.CE >= p.CE && d.UE >= p.UE && (d.CE > p.CE || d.UE > p.UE) {
 				grewCE, grewUE := d.CE-p.CE, d.UE-p.UE
-				if _, err := t.ExecContext(t.ctx, `INSERT OR REPLACE INTO dimm_sample (host_id, key, ts, ce, ue) VALUES (?, ?, ?, ?, ?)`, host.id, key, t.obs, grewCE, grewUE); err != nil {
+				if _, err := t.ExecContext(t.ctx, `INSERT OR REPLACE INTO dimm_sample (placement_id, ts, ce, ue) VALUES (?, ?, ?, ?)`, p.placementID, t.obs, grewCE, grewUE); err != nil {
 					return err
 				}
 				if err := t.memoryErrorsWarning(host.id, key, d, grewCE, grewUE); err != nil {
 					return err
 				}
 			}
+			if _, err := t.ExecContext(t.ctx, `
+				UPDATE dimm_placement SET slot = ?, bank = ?, speed_mts = ?, edac = ?, edac_type = ?, edac_size_bytes = ?, edac_mode = ?, mapping = ?, ce = ?, ue = ?, last_seen = ?
+				WHERE placement_id = ?`,
+				d.Slot, d.Bank, d.SpeedMTs, d.EDAC, d.EDACType, d.EDACBytes, d.EDACMode, d.Mapping, d.CE, d.UE, t.obs, p.placementID); err != nil {
+				return err
+			}
 		}
-		if _, err := t.ExecContext(t.ctx, `
-			INSERT INTO dimm (host_id, key, slot, bank, size_bytes, ranks, type, speed_mts, manufacturer, part, serial, edac, edac_type, edac_size_bytes, mapping, ce, ue, total_width, data_width, edac_mode, first_seen, last_seen, gone_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-			ON CONFLICT (host_id, key) DO UPDATE SET slot = excluded.slot, bank = excluded.bank, size_bytes = excluded.size_bytes, ranks = excluded.ranks, type = excluded.type,
-				speed_mts = excluded.speed_mts, manufacturer = excluded.manufacturer, part = excluded.part, serial = excluded.serial, edac = excluded.edac, edac_type = excluded.edac_type,
-				edac_size_bytes = excluded.edac_size_bytes, mapping = excluded.mapping, ce = excluded.ce, ue = excluded.ue, total_width = excluded.total_width, data_width = excluded.data_width,
-				edac_mode = excluded.edac_mode, first_seen = excluded.first_seen, last_seen = excluded.last_seen, gone_at = NULL`,
-			host.id, key, d.Slot, d.Bank, d.SizeBytes, d.Ranks, d.Type, d.SpeedMTs, d.Manufacturer, d.Part, d.Serial, d.EDAC, d.EDACType, d.EDACBytes, d.Mapping, d.CE, d.UE, d.TotalWidth, d.DataWidth, d.EDACMode, first, t.obs); err != nil {
-			return err
+		if !ok {
+			if _, err := t.ExecContext(t.ctx, `
+				INSERT INTO dimm_placement (module_id, host_id, key, slot, bank, speed_mts, edac, edac_type, edac_size_bytes, edac_mode, mapping, ce, ue, first_seen, last_seen)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				moduleID, host.id, key, d.Slot, d.Bank, d.SpeedMTs, d.EDAC, d.EDACType, d.EDACBytes, d.EDACMode, d.Mapping, d.CE, d.UE, t.obs, t.obs); err != nil {
+				return err
+			}
 		}
 	}
-	for key, p := range prev {
-		if seen[key] || p.gone.Valid {
+	for key, p := range open {
+		if seen[key] {
 			continue
 		}
-		if _, err := t.ExecContext(t.ctx, `UPDATE dimm SET gone_at = ? WHERE host_id = ? AND key = ?`, t.obs, host.id, key); err != nil {
+		if err := t.endDIMMPlacement(p.placementID, "vanished"); err != nil {
 			return err
 		}
 		detail := map[string]any{"change": "vanished", "slot": p.Slot, "edac": p.EDAC, "serial": p.Serial, "part": p.Part, "size_bytes": p.SizeBytes, "last_seen": p.lastSeen}
@@ -165,7 +221,7 @@ func (t *tx) dimmForEDAC(hostID int64, loc string) (DIMM, bool) {
 	if loc == "" {
 		return DIMM{}, false
 	}
-	row := t.QueryRowContext(t.ctx, `SELECT `+dimmColumns+` FROM dimm d WHERE d.host_id = ? AND d.gone_at IS NULL AND ('+' || d.edac || '+') LIKE ? LIMIT 1`, hostID, "%+"+loc+"+%")
+	row := t.QueryRowContext(t.ctx, `SELECT `+dimmColumns+` FROM `+dimmFrom+` WHERE p.host_id = ? AND p.ended_at IS NULL AND ('+' || p.edac || '+') LIKE ? LIMIT 1`, hostID, "%+"+loc+"+%")
 	d, err := scanDIMM(row)
 	if err != nil {
 		return DIMM{}, false
@@ -196,23 +252,23 @@ func (r DIMMRow) Problem() bool {
 // and slot. host narrows to one host; problems keeps only the ones
 // Problem() is true for.
 func (s *Store) ListDIMMs(ctx context.Context, host string, problems bool) ([]DIMMRow, error) {
-	where, args := `WHERE d.gone_at IS NULL AND h.merged_into IS NULL`, []any{}
+	where, args := `WHERE p.ended_at IS NULL AND h.merged_into IS NULL`, []any{}
 	if host != "" {
 		h, err := s.ResolveHost(ctx, host)
 		if err != nil {
 			return nil, err
 		}
-		where += ` AND d.host_id = ?`
+		where += ` AND p.host_id = ?`
 		args = append(args, h.ID)
 	}
 	dayAgo := s.now().Add(-24 * time.Hour).Unix()
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT h.hostname, `+dimmColumns+`,
-		  COALESCE((SELECT SUM(ce) FROM dimm_sample x WHERE x.host_id = d.host_id AND x.key = d.key AND x.ts >= MAX(`+fmt.Sprint(dayAgo)+`, d.first_seen)), 0),
-		  COALESCE((SELECT SUM(ue) FROM dimm_sample x WHERE x.host_id = d.host_id AND x.key = d.key AND x.ts >= MAX(`+fmt.Sprint(dayAgo)+`, d.first_seen)), 0),
-		  (SELECT MAX(ts) FROM dimm_sample x WHERE x.host_id = d.host_id AND x.key = d.key AND x.ts >= d.first_seen),
-		  COALESCE(st.status, 'ok')
-		FROM dimm d JOIN host h USING (host_id) LEFT JOIN dimm_status st ON st.part = d.part AND st.serial = d.serial `+where+` ORDER BY h.hostname, d.slot, d.edac`, args...)
+		SELECT `+dimmColumns+`, h.hostname,
+		  COALESCE((SELECT SUM(ce) FROM dimm_sample x WHERE x.placement_id = p.placement_id AND x.ts >= ?), 0),
+		  COALESCE((SELECT SUM(ue) FROM dimm_sample x WHERE x.placement_id = p.placement_id AND x.ts >= ?), 0),
+		  (SELECT MAX(ts) FROM dimm_sample x WHERE x.placement_id = p.placement_id),
+		  m.status
+		FROM `+dimmFrom+` JOIN host h ON h.host_id = p.host_id `+where+` ORDER BY h.hostname, p.slot, p.edac`, append([]any{dayAgo, dayAgo}, args...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -220,11 +276,9 @@ func (s *Store) ListDIMMs(ctx context.Context, host string, problems bool) ([]DI
 	var out []DIMMRow
 	for rows.Next() {
 		var r DIMMRow
-		var d dimmRow
-		var key string
 		var last sql.NullInt64
-		if err := rows.Scan(&r.Hostname, &key, &d.Slot, &d.Bank, &d.SizeBytes, &d.Ranks, &d.Type, &d.SpeedMTs, &d.Manufacturer, &d.Part, &d.Serial, &d.EDAC, &d.EDACType, &d.EDACBytes, &d.Mapping, &d.CE, &d.UE, &d.TotalWidth, &d.DataWidth, &d.EDACMode, &d.firstSeen, &d.lastSeen, &d.gone,
-			&r.CEDay, &r.UEDay, &last, &r.Status); err != nil {
+		d, err := scanDIMM(rows, &r.Hostname, &r.CEDay, &r.UEDay, &last, &r.Status)
+		if err != nil {
 			return nil, err
 		}
 		r.DIMM, r.FirstSeen, r.LastSeen, r.LastError = d.DIMM, time.Unix(d.firstSeen, 0).UTC(), time.Unix(d.lastSeen, 0).UTC(), unix(last)
@@ -274,14 +328,14 @@ func (s *Store) MemorySummaries(ctx context.Context, host string) ([]MemorySumma
 	}
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT h.host_id, h.hostname, h.mem_total_bytes, h.mem_correction,
-		  COALESCE(SUM(CASE WHEN d.slot != '' THEN d.size_bytes END), 0),
-		  COALESCE(SUM(CASE WHEN d.slot != '' THEN d.edac_size_bytes END), 0),
-		  COALESCE(SUM(CASE WHEN d.slot = '' THEN d.edac_size_bytes END), 0),
-		  COUNT(CASE WHEN d.slot != '' THEN 1 END),
-		  COUNT(CASE WHEN d.slot != '' AND d.data_width IN (32, 64) AND d.total_width - d.data_width IN (8, 16) THEN 1 END),
-		  COUNT(CASE WHEN d.slot != '' AND d.data_width IN (32, 64) AND d.total_width = d.data_width THEN 1 END),
-		  COALESCE(MAX(d.edac_mode), '')
-		FROM host h JOIN dimm d ON d.host_id = h.host_id AND d.gone_at IS NULL `+where+` GROUP BY h.host_id ORDER BY h.hostname`, args...)
+		  COALESCE(SUM(CASE WHEN p.slot != '' THEN m.size_bytes END), 0),
+		  COALESCE(SUM(CASE WHEN p.slot != '' THEN p.edac_size_bytes END), 0),
+		  COALESCE(SUM(CASE WHEN p.slot = '' THEN p.edac_size_bytes END), 0),
+		  COUNT(CASE WHEN p.slot != '' THEN 1 END),
+		  COUNT(CASE WHEN p.slot != '' AND m.data_width IN (32, 64) AND m.total_width - m.data_width IN (8, 16) THEN 1 END),
+		  COUNT(CASE WHEN p.slot != '' AND m.data_width IN (32, 64) AND m.total_width = m.data_width THEN 1 END),
+		  COALESCE(MAX(p.edac_mode), '')
+		FROM host h JOIN dimm_placement p ON p.host_id = h.host_id AND p.ended_at IS NULL JOIN dimm_module m ON m.module_id = p.module_id `+where+` GROUP BY h.host_id ORDER BY h.hostname`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -317,7 +371,7 @@ type oddDIMM struct {
 }
 
 func (s *Store) oddSizedDIMMs(ctx context.Context, hostID int64) ([]oddDIMM, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT slot, size_bytes, edac_size_bytes FROM dimm WHERE host_id = ? AND gone_at IS NULL AND slot != '' AND edac != '' AND edac_size_bytes != size_bytes ORDER BY slot`, hostID)
+	rows, err := s.db.QueryContext(ctx, `SELECT p.slot, m.size_bytes, p.edac_size_bytes FROM `+dimmFrom+` WHERE p.host_id = ? AND p.ended_at IS NULL AND p.slot != '' AND p.edac != '' AND p.edac_size_bytes != m.size_bytes ORDER BY p.slot`, hostID)
 	if err != nil {
 		return nil, err
 	}
